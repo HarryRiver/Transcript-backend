@@ -1,0 +1,23 @@
+# Virtual Environment
+venv/
+ENV/
+env/
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# IDE settings (optional to ignore, but usually safe)
+.vscode/
+
+# OS Files
+.DS_Store
+Thumbs.db
+
+# User config & Environment variables
+.env
+*.log

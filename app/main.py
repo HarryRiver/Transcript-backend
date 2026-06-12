@@ -1,0 +1,133 @@
+import os
+import shutil
+import tempfile
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+import torch
+
+# Import các module tự viết
+from app.utils import check_ffmpeg, convert_to_wav
+from app.transcriber import transcriber_manager
+
+app = FastAPI(
+    title="AI Audio/Video Transcription API",
+    description="Backend API sử dụng FastAPI và Faster-Whisper để chuyển đổi giọng nói thành văn bản sử dụng GPU",
+    version="1.0.0"
+)
+
+# Cấu hình CORS (Cho phép React Frontend truy cập API)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Cho phép tất cả các nguồn (có thể đổi thành localhost:5173 khi chạy chính thức)
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+def cleanup_file(path: str):
+    """Xóa file tạm sau khi xử lý xong."""
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+            print(f"Cleaned up temp file: {path}")
+        except Exception as e:
+            print(f"Error cleaning up file {path}: {e}")
+
+@app.get("/api/health")
+async def health_check():
+    """Kiểm tra sức khỏe hệ thống (Trạng thái GPU, FFmpeg, RAM)."""
+    ffmpeg_ok = check_ffmpeg()
+    cuda_ok = torch.cuda.is_available()
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "None"
+    
+    # Lấy thông tin bộ nhớ GPU nếu khả dụng
+    gpu_memory = {}
+    if cuda_ok:
+        try:
+            total_mem = torch.cuda.get_device_properties(0).total_memory / (1024 ** 2)  # MB
+            allocated_mem = torch.cuda.memory_allocated(0) / (1024 ** 2)  # MB
+            free_mem = total_mem - allocated_mem
+            gpu_memory = {
+                "total_mb": round(total_mem, 2),
+                "allocated_mb": round(allocated_mem, 2),
+                "free_mb": round(free_mem, 2)
+            }
+        except Exception as e:
+            gpu_memory = {"error": str(e)}
+            
+    return {
+        "status": "ok",
+        "ffmpeg": "Available" if ffmpeg_ok else "Not Available (Error)",
+        "cuda": {
+            "available": cuda_ok,
+            "gpu_name": gpu_name,
+            "memory": gpu_memory
+        },
+        "loaded_model": transcriber_manager.current_model_size
+    }
+
+@app.post("/api/transcribe")
+async def transcribe_file(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    model: str = Form("base"),
+    language: str = Form(None)
+):
+    """
+    Endpoint tải lên file và nhận phụ đề transcript kèm mốc thời gian.
+    Hỗ trợ mọi định dạng âm thanh/video (MP3, MP4, WAV, M4A, MKV...).
+    """
+    # 1. Kiểm tra trạng thái FFmpeg trước khi chạy
+    if not check_ffmpeg():
+        raise HTTPException(
+            status_code=500, 
+            detail="FFmpeg is not configured or not found on the server. Please check the setup guide."
+        )
+
+    # 2. Lưu file upload vào thư mục tạm thời
+    suffix = os.path.splitext(file.filename)[1] or ".tmp"
+    input_fd, input_path = tempfile.mkstemp(suffix=suffix)
+    os.close(input_fd)
+
+    try:
+        with open(input_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        print(f"Saved uploaded file to temporary path: {input_path}")
+    except Exception as e:
+        cleanup_file(input_path)
+        raise HTTPException(status_code=500, detail=f"Failed to save uploaded file: {str(e)}")
+
+    # Khởi tạo các biến chứa đường dẫn file để cleanup sau
+    wav_path = None
+
+    try:
+        # 3. Chuyển đổi định dạng file sang WAV 16kHz mono bằng FFmpeg
+        print("Converting input file to standard 16kHz mono WAV...")
+        try:
+            wav_path = convert_to_wav(input_path)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Audio processing error (FFmpeg): {str(e)}")
+
+        # 4. Thực hiện nhận diện giọng nói
+        print(f"Starting transcription using model '{model}'...")
+        # Nếu người dùng gửi string rỗng cho language, đổi thành None để tự động nhận diện
+        lang_code = language if language and language.strip() != "" else None
+        
+        result = transcriber_manager.transcribe(
+            audio_path=wav_path,
+            model_size=model,
+            language=lang_code
+        )
+        
+        result["filename"] = file.filename
+        return result
+
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Transcription error: {str(e)}")
+    finally:
+        # Đảm bảo dọn dẹp tất cả các file tạm sau khi đã gửi phản hồi hoặc xảy ra lỗi
+        background_tasks.add_task(cleanup_file, input_path)
+        if wav_path:
+            background_tasks.add_task(cleanup_file, wav_path)
