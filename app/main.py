@@ -8,6 +8,8 @@ import torch
 # Import các module tự viết
 from app.utils import check_ffmpeg, convert_to_wav
 from app.transcriber import transcriber_manager
+from app.downloader import download_audio
+from pydantic import BaseModel
 
 app = FastAPI(
     title="AI Audio/Video Transcription API",
@@ -129,5 +131,77 @@ async def transcribe_file(
     finally:
         # Đảm bảo dọn dẹp tất cả các file tạm sau khi đã gửi phản hồi hoặc xảy ra lỗi
         background_tasks.add_task(cleanup_file, input_path)
+        if wav_path:
+            background_tasks.add_task(cleanup_file, wav_path)
+
+class TranscribeURLRequest(BaseModel):
+    url: str
+    model: str = "base"
+    language: str = None
+
+@app.post("/api/transcribe-url")
+async def transcribe_url(
+    request: TranscribeURLRequest,
+    background_tasks: BackgroundTasks
+):
+    """
+    Endpoint nhận URL (YouTube, TikTok, Direct media link, Google Drive...)
+    Tải luồng âm thanh về, chuyển đổi sang WAV 16kHz và chạy Whisper AI.
+    """
+    # 1. Kiểm tra trạng thái FFmpeg trước khi chạy
+    if not check_ffmpeg():
+        raise HTTPException(
+            status_code=500, 
+            detail="FFmpeg is not configured or not found on the server. Please check the setup guide."
+        )
+
+    url = request.url
+    model = request.model
+    language = request.language
+
+    # 2. Tải âm thanh từ URL
+    downloaded_path = None
+    try:
+        print(f"Starting download from URL: {url}")
+        downloaded_path = download_audio(url)
+        print(f"Downloaded audio to temporary path: {downloaded_path}")
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to download audio from the provided URL. Error: {str(e)}"
+        )
+
+    wav_path = None
+    try:
+        # 3. Chuyển đổi file tải về sang chuẩn WAV 16kHz
+        print("Converting downloaded audio to WAV 16kHz...")
+        wav_path = convert_to_wav(downloaded_path)
+        
+        # 4. Thực hiện nhận diện giọng nói
+        print(f"Starting transcription using model '{model}'...")
+        # Nếu người dùng gửi string rỗng cho language, đổi thành None để tự động nhận diện
+        lang_code = language if language and language.strip() != "" else None
+        
+        result = transcriber_manager.transcribe(
+            audio_path=wav_path,
+            model_size=model,
+            language=lang_code
+        )
+        
+        # Trả về kèm thông tin tên file (trích xuất từ url hoặc tiêu đề)
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        filename = os.path.basename(parsed.path) or "video_from_url"
+        result["filename"] = filename
+        return result
+
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Transcription error: {str(e)}")
+    finally:
+        # Đăng ký dọn dẹp các file tạm ở background sau khi đã trả phản hồi
+        if downloaded_path:
+            background_tasks.add_task(cleanup_file, downloaded_path)
         if wav_path:
             background_tasks.add_task(cleanup_file, wav_path)
