@@ -5,3 +5,4 @@ httpx>=0.28.1
 torch==2.5.1+cu121 --find-links https://download.pytorch.org/whl/cu121
 faster-whisper>=1.2.1
 yt-dlp>=2026.6.9
+websockets>=14.0
