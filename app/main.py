@@ -1,6 +1,10 @@
 import os
+import asyncio
 import shutil
 import tempfile
+import logging
+
+logger = logging.getLogger("uvicorn")
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import torch
@@ -23,8 +27,17 @@ app.add_middleware(
     allow_origins=["*"],  # Cho phép tất cả các nguồn (có thể đổi thành localhost:5173 khi chạy chính thức)
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
-)
+    allow_headers=["*"],)
+
+@app.on_event("startup")
+async def startup_event():
+    logger.info("Eagerly loading default Whisper model 'base' at startup...")
+    try:
+        await asyncio.to_thread(transcriber_manager.get_model, "base")
+        logger.info("Default Whisper model 'base' loaded successfully at startup!")
+    except Exception as e:
+        logger.warning(f"Failed to load default Whisper model 'base' at startup: {e}")
+
 
 def cleanup_file(path: str):
     """Xóa file tạm sau khi xử lý xong."""
@@ -219,11 +232,15 @@ async def websocket_endpoint(websocket: WebSocket):
     params = websocket.query_params
     model_size = params.get("model", "base")
     language = params.get("language", None)
-    if language == "auto" or (language and language.strip() == ""):
+    if not language or language == "auto" or language.strip() == "":
         language = None
         
-    print(f"WebSocket client connected: model={model_size}, language={language}")
+    logger.info(f"WebSocket client connected: model={model_size}, language={language}")
     transcriber = StreamingTranscriber(model_size=model_size, language=language)
+    
+    import time
+    last_transcribe_time = 0.0
+    transcribe_interval = 0.5  # Chạy nhận dạng tối đa 2 lần mỗi giây
     
     try:
         while True:
@@ -234,13 +251,18 @@ async def websocket_endpoint(websocket: WebSocket):
                 audio_bytes = data["bytes"]
                 transcriber.append_audio(audio_bytes)
                 
-                # Thực hiện nhận diện trên buffer hiện tại và gửi kết quả về
-                try:
-                    result = transcriber.transcribe_current()
-                    await websocket.send_json(result)
-                except Exception as e:
-                    print(f"Error during streaming transcription: {e}")
-                    await websocket.send_json({"error": str(e)})
+                # Thực hiện nhận diện định kỳ trên buffer hiện tại và gửi kết quả về
+                current_time = time.time()
+                if current_time - last_transcribe_time >= transcribe_interval:
+                    try:
+                        result = await asyncio.to_thread(transcriber.transcribe_current)
+                        await websocket.send_json(result)
+                        last_transcribe_time = time.time()
+                    except Exception as e:
+                        import traceback
+                        logger.error("Error during streaming transcription:")
+                        traceback.print_exc()
+                        await websocket.send_json({"error": str(e)})
                     
             elif "text" in data:
                 # Cho phép nhận diện các gói điều khiển JSON (ví dụ đóng luồng)
@@ -248,14 +270,17 @@ async def websocket_endpoint(websocket: WebSocket):
                 try:
                     msg = json.loads(data["text"])
                     if msg.get("type") == "close":
-                        print("Client requested to close stream")
+                        logger.info("Client requested to close stream. Flushing remaining buffer...")
+                        final_result = await asyncio.to_thread(transcriber.flush)
+                        await websocket.send_json(final_result)
                         break
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.error(f"Error processing text message or flushing: {e}")
+                    break
                     
     except WebSocketDisconnect:
-        print("WebSocket client disconnected normally")
+        logger.info("WebSocket client disconnected normally")
     except Exception as e:
-        print(f"WebSocket error: {e}")
+        logger.error(f"WebSocket error: {e}")
     finally:
-        print("WebSocket connection closed, cleaning up streaming buffer")
+        logger.info("WebSocket connection closed, cleaning up streaming buffer")

@@ -46,13 +46,26 @@ class TranscriptionManager:
         """
         model = self.get_model(model_size)
         
+        # Cấu hình tối ưu hóa cho tiếng Việt hoặc cấu hình mặc định
+        initial_prompt = None
+        current_beam_size = 5
+        no_repeat_ngram_size = 0
+        
+        if language == "vi":
+            initial_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
+            current_beam_size = 7
+            no_repeat_ngram_size = 3
+        
         # Thực hiện nhận diện
-        # beam_size=5 là cấu hình cân bằng giữa độ chính xác và tốc độ
+        # beam_size=5 là cấu hình cân bằng, beam_size=7 cho tiếng Việt
         # Nếu language=None, mô hình sẽ tự động nhận diện ngôn ngữ
         segments, info = model.transcribe(
             audio_path,
-            beam_size=5,
-            language=language
+            beam_size=current_beam_size,
+            language=language,
+            initial_prompt=initial_prompt,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            vad_filter=True
         )
         
         segments_list = []
@@ -105,12 +118,23 @@ class StreamingTranscriber:
             
         model = transcriber_manager.get_model(self.model_size)
         
+        # Cấu hình tối ưu hóa cho tiếng Việt hoặc cấu hình mặc định cho luồng live
+        initial_prompt = None
+        current_beam_size = 3
+        no_repeat_ngram_size = 0
+        
+        if self.language == "vi":
+            initial_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
+            current_beam_size = 7
+            no_repeat_ngram_size = 3
+            
         # Nhận diện giọng nói từ mảng float32 trực tiếp
-        # beam_size=3 và vad_filter=True giúp phản hồi nhanh và chính xác hơn cho luồng live
         segments, info = model.transcribe(
             self.audio_buffer,
-            beam_size=3,
+            beam_size=current_beam_size,
             language=self.language,
+            initial_prompt=initial_prompt,
+            no_repeat_ngram_size=no_repeat_ngram_size,
             vad_filter=True
         )
         
@@ -135,9 +159,60 @@ class StreamingTranscriber:
             should_commit = True
             
         if should_commit:
-            self.time_offset += duration
-            self.audio_buffer = np.zeros(0, dtype=np.float32)
+            if len(segments_list) > 0:
+                last_end = segments_list[-1].end
+                # Dịch chuyển time_offset theo thời gian kết thúc của segment cuối cùng
+                self.time_offset += last_end
+                # Giữ lại phần audio dư thừa chưa được nhận dạng ở cuối buffer
+                keep_samples = len(self.audio_buffer) - int(last_end * self.sample_rate)
+                if keep_samples > 0:
+                    self.audio_buffer = self.audio_buffer[-keep_samples:]
+                else:
+                    self.audio_buffer = np.zeros(0, dtype=np.float32)
+            else:
+                self.time_offset += duration
+                self.audio_buffer = np.zeros(0, dtype=np.float32)
+                
             return {"segments": res_segments, "is_final": True}
             
         return {"segments": res_segments, "is_final": False}
+
+    def flush(self) -> dict:
+        """Buộc nhận dạng và trả về toàn bộ phần âm thanh còn sót lại trong buffer khi đóng kết nối."""
+        duration = self.get_duration()
+        if duration < 0.1:
+            return {"segments": [], "is_final": True}
+            
+        model = transcriber_manager.get_model(self.model_size)
+        
+        # Cấu hình tối ưu hóa cho tiếng Việt hoặc cấu hình mặc định
+        initial_prompt = None
+        current_beam_size = 3
+        no_repeat_ngram_size = 0
+        
+        if self.language == "vi":
+            initial_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
+            current_beam_size = 7
+            no_repeat_ngram_size = 3
+            
+        segments, info = model.transcribe(
+            self.audio_buffer,
+            beam_size=current_beam_size,
+            language=self.language,
+            initial_prompt=initial_prompt,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            vad_filter=True
+        )
+        
+        res_segments = []
+        for s in list(segments):
+            res_segments.append({
+                "start": round(self.time_offset + s.start, 2),
+                "end": round(self.time_offset + s.end, 2),
+                "text": s.text.strip()
+            })
+            
+        self.audio_buffer = np.zeros(0, dtype=np.float32)
+        return {"segments": res_segments, "is_final": True}
+
 
