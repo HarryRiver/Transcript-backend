@@ -1,13 +1,13 @@
 import os
 import shutil
 import tempfile
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import torch
 
 # Import các module tự viết
 from app.utils import check_ffmpeg, convert_to_wav
-from app.transcriber import transcriber_manager
+from app.transcriber import transcriber_manager, StreamingTranscriber
 from app.downloader import download_audio
 from pydantic import BaseModel
 
@@ -205,3 +205,57 @@ async def transcribe_url(
             background_tasks.add_task(cleanup_file, downloaded_path)
         if wav_path:
             background_tasks.add_task(cleanup_file, wav_path)
+
+
+@app.websocket("/api/stream-transcribe")
+async def websocket_endpoint(websocket: WebSocket):
+    """
+    Endpoint nhận dữ liệu âm thanh trực tiếp từ client qua WebSocket và
+    trả về phụ đề nhận dạng trong thời gian thực.
+    """
+    await websocket.accept()
+    
+    # Đọc cấu hình từ query parameters
+    params = websocket.query_params
+    model_size = params.get("model", "base")
+    language = params.get("language", None)
+    if language == "auto" or (language and language.strip() == ""):
+        language = None
+        
+    print(f"WebSocket client connected: model={model_size}, language={language}")
+    transcriber = StreamingTranscriber(model_size=model_size, language=language)
+    
+    try:
+        while True:
+            # Nhận gói tin từ WebSocket
+            data = await websocket.receive()
+            
+            if "bytes" in data:
+                audio_bytes = data["bytes"]
+                transcriber.append_audio(audio_bytes)
+                
+                # Thực hiện nhận diện trên buffer hiện tại và gửi kết quả về
+                try:
+                    result = transcriber.transcribe_current()
+                    await websocket.send_json(result)
+                except Exception as e:
+                    print(f"Error during streaming transcription: {e}")
+                    await websocket.send_json({"error": str(e)})
+                    
+            elif "text" in data:
+                # Cho phép nhận diện các gói điều khiển JSON (ví dụ đóng luồng)
+                import json
+                try:
+                    msg = json.loads(data["text"])
+                    if msg.get("type") == "close":
+                        print("Client requested to close stream")
+                        break
+                except Exception:
+                    pass
+                    
+    except WebSocketDisconnect:
+        print("WebSocket client disconnected normally")
+    except Exception as e:
+        print(f"WebSocket error: {e}")
+    finally:
+        print("WebSocket connection closed, cleaning up streaming buffer")

@@ -74,3 +74,70 @@ class TranscriptionManager:
 
 # Khởi tạo một thực thể duy nhất dùng chung cho toàn server (Singleton pattern)
 transcriber_manager = TranscriptionManager()
+
+
+import numpy as np
+
+class StreamingTranscriber:
+    def __init__(self, model_size: str = "base", language: str = None):
+        self.model_size = model_size
+        self.language = language
+        self.audio_buffer = np.zeros(0, dtype=np.float32)
+        self.sample_rate = 16000
+        self.time_offset = 0.0
+
+    def append_audio(self, chunk_bytes: bytes):
+        """Chuyển đổi 16-bit PCM bytes sang float32 và ghép vào buffer."""
+        if not chunk_bytes or len(chunk_bytes) == 0:
+            return
+        # Chuyển đổi từ raw bytes (PCM 16-bit) sang float32 trong khoảng [-1.0, 1.0]
+        new_samples = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        self.audio_buffer = np.concatenate([self.audio_buffer, new_samples])
+
+    def get_duration(self) -> float:
+        return len(self.audio_buffer) / self.sample_rate
+
+    def transcribe_current(self) -> dict:
+        """Thực hiện nhận diện trên buffer hiện tại và quyết định có chốt câu hay không."""
+        duration = self.get_duration()
+        if duration < 0.5:
+            return {"segments": [], "is_final": False}
+            
+        model = transcriber_manager.get_model(self.model_size)
+        
+        # Nhận diện giọng nói từ mảng float32 trực tiếp
+        # beam_size=3 và vad_filter=True giúp phản hồi nhanh và chính xác hơn cho luồng live
+        segments, info = model.transcribe(
+            self.audio_buffer,
+            beam_size=3,
+            language=self.language,
+            vad_filter=True
+        )
+        
+        segments_list = list(segments)
+        res_segments = []
+        for s in segments_list:
+            res_segments.append({
+                "start": round(self.time_offset + s.start, 2),
+                "end": round(self.time_offset + s.end, 2),
+                "text": s.text.strip()
+            })
+            
+        should_commit = False
+        if len(segments_list) > 0:
+            last_end = segments_list[-1].end
+            silence_at_end = duration - last_end
+            # Nếu im lặng quá 1.5 giây hoặc buffer quá 15 giây, thực hiện chốt (commit)
+            if silence_at_end > 1.5 or duration > 15.0:
+                should_commit = True
+        elif duration > 5.0:
+            # Im lặng kéo dài và không nhận diện được chữ nào, dọn buffer để tránh lag
+            should_commit = True
+            
+        if should_commit:
+            self.time_offset += duration
+            self.audio_buffer = np.zeros(0, dtype=np.float32)
+            return {"segments": res_segments, "is_final": True}
+            
+        return {"segments": res_segments, "is_final": False}
+
