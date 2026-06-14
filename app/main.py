@@ -13,6 +13,7 @@ import torch
 from app.utils import check_ffmpeg, convert_to_wav
 from app.transcriber import transcriber_manager, StreamingTranscriber
 from app.downloader import download_audio
+from app.llm_refiner import llm_refiner
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -31,12 +32,13 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event():
-    logger.info("Eagerly loading default Whisper model 'base' at startup...")
+    logger.info("Eagerly loading Whisper models 'base' and 'medium' at startup...")
     try:
         await asyncio.to_thread(transcriber_manager.get_model, "base")
-        logger.info("Default Whisper model 'base' loaded successfully at startup!")
+        await asyncio.to_thread(transcriber_manager.get_model, "medium")
+        logger.info("Whisper models 'base' and 'medium' loaded successfully at startup!")
     except Exception as e:
-        logger.warning(f"Failed to load default Whisper model 'base' at startup: {e}")
+        logger.warning(f"Failed to load default Whisper models at startup: {e}")
 
 
 def cleanup_file(path: str):
@@ -55,13 +57,14 @@ async def health_check():
     cuda_ok = torch.cuda.is_available()
     gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "None"
     
-    # Lấy thông tin bộ nhớ GPU nếu khả dụng
+    # Lấy thông tin bộ nhớ GPU thực tế từ Driver
     gpu_memory = {}
     if cuda_ok:
         try:
-            total_mem = torch.cuda.get_device_properties(0).total_memory / (1024 ** 2)  # MB
-            allocated_mem = torch.cuda.memory_allocated(0) / (1024 ** 2)  # MB
-            free_mem = total_mem - allocated_mem
+            free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(0)
+            total_mem = total_mem_bytes / (1024 ** 2)  # MB
+            free_mem = free_mem_bytes / (1024 ** 2)    # MB
+            allocated_mem = total_mem - free_mem
             gpu_memory = {
                 "total_mb": round(total_mem, 2),
                 "allocated_mb": round(allocated_mem, 2),
@@ -78,7 +81,9 @@ async def health_check():
             "gpu_name": gpu_name,
             "memory": gpu_memory
         },
-        "loaded_model": transcriber_manager.current_model_size
+        "loaded_models": list(transcriber_manager.models.keys()),
+        "llm_configured": llm_refiner.is_configured(),
+        "llm_provider": llm_refiner.provider if llm_refiner.is_configured() else None
     }
 
 @app.post("/api/transcribe")
@@ -124,15 +129,25 @@ async def transcribe_file(
             raise HTTPException(status_code=400, detail=f"Audio processing error (FFmpeg): {str(e)}")
 
         # 4. Thực hiện nhận diện giọng nói
-        print(f"Starting transcription using model '{model}'...")
+        # Tự động chọn mô hình chất lượng cao 'medium' cho file upload để đảm bảo độ chính xác
+        target_model = "medium"
+        print(f"Starting transcription using model '{target_model}'...")
         # Nếu người dùng gửi string rỗng cho language, đổi thành None để tự động nhận diện
         lang_code = language if language and language.strip() != "" else None
         
         result = transcriber_manager.transcribe(
             audio_path=wav_path,
-            model_size=model,
+            model_size=target_model,
             language=lang_code
         )
+        
+        # Thực hiện lọc ngữ cảnh bằng LLM nếu được cấu hình
+        if llm_refiner.is_configured() and result.get("segments"):
+            print("Running LLM post-processing for batch segments...")
+            refined_segs = await llm_refiner.refine_segments_batch(
+                segments=result["segments"]
+            )
+            result["segments"] = refined_segs
         
         result["filename"] = file.filename
         return result
@@ -191,15 +206,25 @@ async def transcribe_url(
         wav_path = convert_to_wav(downloaded_path)
         
         # 4. Thực hiện nhận diện giọng nói
-        print(f"Starting transcription using model '{model}'...")
+        # Tự động chọn mô hình chất lượng cao 'medium' cho URL transcription để đảm bảo độ chính xác
+        target_model = "medium"
+        print(f"Starting transcription using model '{target_model}'...")
         # Nếu người dùng gửi string rỗng cho language, đổi thành None để tự động nhận diện
         lang_code = language if language and language.strip() != "" else None
         
         result = transcriber_manager.transcribe(
             audio_path=wav_path,
-            model_size=model,
+            model_size=target_model,
             language=lang_code
         )
+        
+        # Thực hiện lọc ngữ cảnh bằng LLM nếu được cấu hình
+        if llm_refiner.is_configured() and result.get("segments"):
+            print("Running LLM post-processing for URL batch segments...")
+            refined_segs = await llm_refiner.refine_segments_batch(
+                segments=result["segments"]
+            )
+            result["segments"] = refined_segs
         
         # Trả về kèm thông tin tên file (trích xuất từ url hoặc tiêu đề)
         import urllib.parse
@@ -230,12 +255,15 @@ async def websocket_endpoint(websocket: WebSocket):
     
     # Đọc cấu hình từ query parameters
     params = websocket.query_params
-    model_size = params.get("model", "base")
+    # Luôn cố định sử dụng mô hình tối ưu cho thời gian thực 'base' cho live transcription
+    model_size = "base"
     language = params.get("language", None)
     if not language or language == "auto" or language.strip() == "":
         language = None
         
-    logger.info(f"WebSocket client connected: model={model_size}, language={language}")
+    refine_enabled = llm_refiner.is_configured()
+        
+    logger.info(f"WebSocket client connected: model={model_size}, language={language}, refine={refine_enabled}")
     transcriber = StreamingTranscriber(model_size=model_size, language=language)
     
     import time
@@ -256,6 +284,27 @@ async def websocket_endpoint(websocket: WebSocket):
                 if current_time - last_transcribe_time >= transcribe_interval:
                     try:
                         result = await asyncio.to_thread(transcriber.transcribe_current)
+                        
+                        # Nếu chốt câu và được bật Refine, thực hiện sửa lỗi qua LLM và lưu vào history
+                        if result.get("segments"):
+                            raw_texts = [seg["text"] for seg in result["segments"]]
+                            
+                            if refine_enabled and result.get("is_final"):
+                                for seg in result["segments"]:
+                                    refined_text = await llm_refiner.refine_text(
+                                        text=seg["text"],
+                                        context_history=transcriber.transcript_history
+                                    )
+                                    seg["text"] = refined_text
+                                    transcriber.transcript_history.append(refined_text)
+                            elif result.get("is_final"):
+                                for text in raw_texts:
+                                    transcriber.transcript_history.append(text)
+                                    
+                            # Giới hạn lịch sử
+                            if len(transcriber.transcript_history) > 5:
+                                transcriber.transcript_history = transcriber.transcript_history[-5:]
+                                
                         await websocket.send_json(result)
                         last_transcribe_time = time.time()
                     except Exception as e:
@@ -272,6 +321,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     if msg.get("type") == "close":
                         logger.info("Client requested to close stream. Flushing remaining buffer...")
                         final_result = await asyncio.to_thread(transcriber.flush)
+                        
+                        # Tinh chỉnh câu cuối trước khi trả về nếu được bật
+                        if refine_enabled and final_result.get("segments"):
+                            for seg in final_result["segments"]:
+                                refined_text = await llm_refiner.refine_text(
+                                    text=seg["text"],
+                                    context_history=transcriber.transcript_history
+                                )
+                                seg["text"] = refined_text
+                                
                         await websocket.send_json(final_result)
                         break
                 except Exception as e:
