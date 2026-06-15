@@ -14,6 +14,7 @@ from app.utils import check_ffmpeg, convert_to_wav
 from app.transcriber import transcriber_manager, StreamingTranscriber
 from app.downloader import download_audio
 from app.llm_refiner import llm_refiner
+from app.youtube_caption_fetcher import extract_youtube_video_id, fetch_youtube_caption
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -175,6 +176,7 @@ async def transcribe_url(
     """
     Endpoint nhận URL (YouTube, TikTok, Direct media link, Google Drive...)
     Tải luồng âm thanh về, chuyển đổi sang WAV 16kHz và chạy Whisper AI.
+    Tích hợp Fast-path lấy trực tiếp phụ đề YouTube nếu khả dụng.
     """
     # 1. Kiểm tra trạng thái FFmpeg trước khi chạy
     if not check_ffmpeg():
@@ -187,7 +189,35 @@ async def transcribe_url(
     model = request.model
     language = request.language
 
-    # 2. Tải âm thanh từ URL
+    # 2. Fast-path: Thử cào phụ đề trực tiếp từ YouTube
+    video_id = extract_youtube_video_id(url)
+    if video_id:
+        print(f"Detected YouTube URL. Trying fast-path caption retrieval for video ID: {video_id}...")
+        # Lấy phụ đề chạy bất đồng bộ trong Thread Pool để tránh blocking
+        segments = await asyncio.to_thread(fetch_youtube_caption, video_id)
+        if segments:
+            print("Successfully retrieved captions from YouTube! Running LLM refinement if configured...")
+            result = {
+                "language": language or "auto",
+                "duration": segments[-1]["end"] if segments else 0.0,
+                "segments": segments,
+                "filename": f"youtube_{video_id}"
+            }
+            
+            # Thực hiện lọc ngữ cảnh bằng LLM nếu được cấu hình
+            if llm_refiner.is_configured() and result.get("segments"):
+                print("Running LLM post-processing for fast-path YouTube segments...")
+                refined_segs = await llm_refiner.refine_segments_batch(
+                    segments=result["segments"]
+                )
+                result["segments"] = refined_segs
+                
+            return result
+            
+        print("Fast-path captions not available or failed. Falling back to slow-path download & Whisper STT...")
+
+    # Luồng Slow-path truyền thống:
+    # 3. Tải âm thanh từ URL
     downloaded_path = None
     try:
         print(f"Starting download from URL: {url}")
@@ -201,11 +231,11 @@ async def transcribe_url(
 
     wav_path = None
     try:
-        # 3. Chuyển đổi file tải về sang chuẩn WAV 16kHz
+        # 4. Chuyển đổi file tải về sang chuẩn WAV 16kHz
         print("Converting downloaded audio to WAV 16kHz...")
         wav_path = convert_to_wav(downloaded_path)
         
-        # 4. Thực hiện nhận diện giọng nói
+        # 5. Thực hiện nhận diện giọng nói
         # Tự động chọn mô hình chất lượng cao 'medium' cho URL transcription để đảm bảo độ chính xác
         target_model = "medium"
         print(f"Starting transcription using model '{target_model}'...")
@@ -243,6 +273,43 @@ async def transcribe_url(
             background_tasks.add_task(cleanup_file, downloaded_path)
         if wav_path:
             background_tasks.add_task(cleanup_file, wav_path)
+
+
+async def background_refine(websocket: WebSocket, segment_id: int, raw_text: str, history: list):
+    """
+    Tác vụ chạy ngầm gửi câu lên LLM Refiner bất đồng bộ để tránh chặn WebSocket event loop.
+    Đồng thời áp dụng bộ lọc thông minh (Selective Refinement) để tiết kiệm tài nguyên.
+    """
+    try:
+        # 1. Bộ lọc thông minh: Bỏ qua nếu câu quá ngắn (<= 4 từ)
+        words = raw_text.strip().split()
+        if len(words) <= 4:
+            return
+
+        # 2. Tinh chỉnh qua LLM Refiner
+        refined_text = await llm_refiner.refine_text(
+            text=raw_text,
+            context_history=history
+        )
+
+        # 3. Gửi cập nhật về client nếu câu dịch được cải thiện/thay đổi
+        if refined_text and refined_text.strip() != raw_text.strip():
+            await websocket.send_json({
+                "type": "refined_update",
+                "segment_id": segment_id,
+                "text": refined_text
+            })
+            
+            # Cập nhật lịch sử hội thoại của transcriber
+            try:
+                for idx, text in enumerate(history):
+                    if text == raw_text:
+                        history[idx] = refined_text
+                        break
+            except Exception:
+                pass
+    except Exception as e:
+        logger.error(f"Error in background live refinement: {e}")
 
 
 @app.websocket("/api/stream-transcribe")
@@ -285,25 +352,29 @@ async def websocket_endpoint(websocket: WebSocket):
                     try:
                         result = await asyncio.to_thread(transcriber.transcribe_current)
                         
-                        # Nếu chốt câu và được bật Refine, thực hiện sửa lỗi qua LLM và lưu vào history
+                        # Nếu chốt câu, thực hiện cập nhật lịch sử và gửi kết quả thô về ngay lập tức
                         if result.get("segments"):
                             raw_texts = [seg["text"] for seg in result["segments"]]
                             
-                            if refine_enabled and result.get("is_final"):
-                                for seg in result["segments"]:
-                                    refined_text = await llm_refiner.refine_text(
-                                        text=seg["text"],
-                                        context_history=transcriber.transcript_history
-                                    )
-                                    seg["text"] = refined_text
-                                    transcriber.transcript_history.append(refined_text)
-                            elif result.get("is_final"):
+                            if result.get("is_final"):
                                 for text in raw_texts:
                                     transcriber.transcript_history.append(text)
                                     
-                            # Giới hạn lịch sử
-                            if len(transcriber.transcript_history) > 5:
-                                transcriber.transcript_history = transcriber.transcript_history[-5:]
+                                # Giới hạn lịch sử
+                                if len(transcriber.transcript_history) > 5:
+                                    transcriber.transcript_history = transcriber.transcript_history[-5:]
+                                    
+                                # Tạo task chạy ngầm tinh chỉnh nếu được cấu hình
+                                if refine_enabled:
+                                    for seg in result["segments"]:
+                                        asyncio.create_task(
+                                            background_refine(
+                                                websocket=websocket,
+                                                segment_id=seg["id"],
+                                                raw_text=seg["text"],
+                                                history=transcriber.transcript_history
+                                            )
+                                        )
                                 
                         await websocket.send_json(result)
                         last_transcribe_time = time.time()

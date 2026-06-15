@@ -89,6 +89,7 @@ class StreamingTranscriber:
         self.sample_rate = 16000
         self.time_offset = 0.0
         self.transcript_history = []  # Lưu giữ lịch sử các câu đã chốt phục vụ cửa sổ ngữ cảnh
+        self.segment_counter = 0  # Bộ đếm ID cho các phân đoạn trong live stream
 
     def append_audio(self, chunk_bytes: bytes):
         """Chuyển đổi 16-bit PCM bytes sang float32 và ghép vào buffer."""
@@ -157,6 +158,7 @@ class StreamingTranscriber:
             should_commit = True
             
         if should_commit:
+            final_segments = []
             if len(segments_list) > 0:
                 last_end = segments_list[-1].end
                 # Dịch chuyển time_offset theo thời gian kết thúc của segment cuối cùng
@@ -167,11 +169,21 @@ class StreamingTranscriber:
                     self.audio_buffer = self.audio_buffer[-keep_samples:]
                 else:
                     self.audio_buffer = np.zeros(0, dtype=np.float32)
+                
+                # Gán ID chốt cố định cho các segment
+                for s in res_segments:
+                    self.segment_counter += 1
+                    s["id"] = self.segment_counter
+                    final_segments.append(s)
             else:
                 self.time_offset += duration
                 self.audio_buffer = np.zeros(0, dtype=np.float32)
                 
-            return {"segments": res_segments, "is_final": True}
+            return {"segments": final_segments, "is_final": True}
+            
+        # Gán ID tạm thời nếu chưa chốt (không tăng segment_counter thực tế)
+        for idx, s in enumerate(res_segments):
+            s["id"] = self.segment_counter + 1 + idx
             
         return {"segments": res_segments, "is_final": False}
 
@@ -211,7 +223,9 @@ class StreamingTranscriber:
         
         res_segments = []
         for s in list(segments):
+            self.segment_counter += 1
             res_segments.append({
+                "id": self.segment_counter,
                 "start": round(self.time_offset + s.start, 2),
                 "end": round(self.time_offset + s.end, 2),
                 "text": s.text.strip()
