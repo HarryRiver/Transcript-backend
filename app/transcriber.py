@@ -4,25 +4,15 @@ import gc
 
 class TranscriptionManager:
     def __init__(self):
-        self.model = None
-        self.current_model_size = None
+        self.models = {}
 
     def get_model(self, model_size: str = "base"):
         """
         Lấy mô hình Whisper từ bộ nhớ cache hoặc load mới từ disk.
-        Tự động dọn dẹp VRAM khi chuyển đổi giữa các kích thước mô hình (Tiny -> Small...).
+        Lưu trữ song song nhiều kích thước mô hình (base, medium...) trong VRAM để tránh nạp/hạ liên tục.
         """
-        if self.model is not None and self.current_model_size == model_size:
-            return self.model
-
-        # Giải phóng bộ nhớ GPU trước khi tải mô hình mới
-        if self.model is not None:
-            print(f"Unloading previous model '{self.current_model_size}' to free VRAM...")
-            del self.model
-            self.model = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        if model_size in self.models:
+            return self.models[model_size]
 
         # Xác định thiết bị chạy (GPU CUDA hoặc CPU)
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -35,10 +25,10 @@ class TranscriptionManager:
         from faster_whisper import WhisperModel
         
         # Khởi tạo mô hình
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
-        self.current_model_size = model_size
+        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        self.models[model_size] = model
         
-        return self.model
+        return model
 
     def transcribe(self, audio_path: str, model_size: str = "base", language: str = None) -> dict:
         """
@@ -98,6 +88,7 @@ class StreamingTranscriber:
         self.audio_buffer = np.zeros(0, dtype=np.float32)
         self.sample_rate = 16000
         self.time_offset = 0.0
+        self.transcript_history = []  # Lưu giữ lịch sử các câu đã chốt phục vụ cửa sổ ngữ cảnh
 
     def append_audio(self, chunk_bytes: bytes):
         """Chuyển đổi 16-bit PCM bytes sang float32 và ghép vào buffer."""
@@ -119,14 +110,21 @@ class StreamingTranscriber:
         model = transcriber_manager.get_model(self.model_size)
         
         # Cấu hình tối ưu hóa cho tiếng Việt hoặc cấu hình mặc định cho luồng live
-        initial_prompt = None
+        base_prompt = ""
         current_beam_size = 3
         no_repeat_ngram_size = 0
         
         if self.language == "vi":
-            initial_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
+            base_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
             current_beam_size = 7
             no_repeat_ngram_size = 3
+            
+        # Kết hợp base_prompt với lịch sử hội thoại gần nhất để làm ngữ cảnh (Sliding Context Window)
+        if self.transcript_history:
+            history_text = " ".join(self.transcript_history)
+            initial_prompt = f"{base_prompt} {history_text}".strip()
+        else:
+            initial_prompt = base_prompt if base_prompt else None
             
         # Nhận diện giọng nói từ mảng float32 trực tiếp
         segments, info = model.transcribe(
@@ -186,14 +184,21 @@ class StreamingTranscriber:
         model = transcriber_manager.get_model(self.model_size)
         
         # Cấu hình tối ưu hóa cho tiếng Việt hoặc cấu hình mặc định
-        initial_prompt = None
+        base_prompt = ""
         current_beam_size = 3
         no_repeat_ngram_size = 0
         
         if self.language == "vi":
-            initial_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
+            base_prompt = "Chào mọi người, đây là cuộc họp trực tuyến nói tiếng Việt chính xác, đầy đủ dấu, ngôn từ tự nhiên, không viết tắt, không dịch sai chính tả."
             current_beam_size = 7
             no_repeat_ngram_size = 3
+            
+        # Kết hợp base_prompt với lịch sử hội thoại gần nhất
+        if self.transcript_history:
+            history_text = " ".join(self.transcript_history)
+            initial_prompt = f"{base_prompt} {history_text}".strip()
+        else:
+            initial_prompt = base_prompt if base_prompt else None
             
         segments, info = model.transcribe(
             self.audio_buffer,
